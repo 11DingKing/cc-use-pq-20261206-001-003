@@ -45,6 +45,8 @@ const operations = {
     api.explain(a.review, a.route, a.scenario ?? null, numeric(a.after ?? '0', 'after'), numeric(a.limit ?? '32', 'limit')) },
   stage: { required: ['input'], run: (api, a) => api.stage(readDocument(a.input)) },
   import: { required: ['input'], run: (api, a) => api.import(readDocument(a.input, 2_000_000)) },
+  'resume-import': { required: ['input'], run: (api, a) => api.importResume(readDocument(a.input, 2_000_000)) },
+  resume: { required: ['input'], run: (api, a) => api.resumeQuery(readDocument(a.input)) },
   review: { required: ['input'], run: (api, a) => api.review(readDocument(a.input)) },
   approve: { required: ['input'], run: (api, a) => api.approve(readDocument(a.input)) },
   report: { required: ['review'], run: (api, a) => api.report(a.review) },

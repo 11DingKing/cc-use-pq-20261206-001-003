@@ -2,8 +2,9 @@ import { planPreview, routeExplanation } from '../gate/inspection.js';
 import { contrast } from '../gate/compare.js';
 import { check, hex, parse } from '../lib/format.js';
 import { registry } from '../lib/register.js';
-import { approve, dashboard, historical, loadPolicy, review, seed, stage } from '../ledger/control.js';
+import { approve, dashboard, historical, loadPolicy, resumeQuery as resumeQueryLedger, review, seed, stage } from '../ledger/control.js';
 import { admit, loadBatch } from '../ledger/records.js';
+import { admitResume } from '../ledger/resumes.js';
 import { newStore, openStore, state } from '../ledger/store.js';
 import { timeline } from '../ledger/timeline.js';
 import { inspectIntegrity } from '../ledger/integrity.js';
@@ -54,6 +55,14 @@ export function workspace(file, clock = Date.now) {
       const now = clock();
       return db.write(now, q => admit(q, authority, raw, now));
     },
+    importResume(raw) {
+      const now = clock();
+      return db.write(now, q => admitResume(q, authority, raw, now));
+    },
+    resumeQuery(raw) {
+      const now = clock();
+      return db.read(q => resumeQueryLedger(q, authority, raw, now));
+    },
     review(raw) {
       const now = clock();
       return db.write(now, (q, context) => review(q, authority, context, raw, now));
@@ -77,6 +86,7 @@ export function workspace(file, clock = Date.now) {
           candidate: loadPolicy(q, authority, report.candidate).document,
           review: entry.digest, reviewedAt: entry.reviewAt, stagedAt: entry.stagedAt,
           window: report.window, packets: entry.packets, bindings: entry.bindings,
+          resumePackets: entry.resumePackets ?? [], extraPolicies: entry.extraPolicies ?? [],
         };
       });
     },

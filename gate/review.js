@@ -1,6 +1,7 @@
 import { check, compare, digest, time } from '../lib/format.js';
 import { policiesDiffer, ruleIdentity } from '../lib/policy.js';
 import { judge, staticFindings } from './authorize.js';
+import { evaluateResumptions, AWAITING_EVIDENCE } from './resume.js';
 
 const MAX_WINDOW = 48 * 60 * 60 * 1000;
 const MAX_RELEASE_AGE = 3 * 60 * 60 * 1000;
@@ -63,29 +64,39 @@ function routeReview(authority, route, baseline, candidate, current, earlier) {
   };
 }
 
-export function evaluate(authority, active, candidate, window, observations, stagedAt) {
+export function evaluate(authority, active, candidate, window, observations, stagedAt, extras = {}) {
   check(observations.active.length + observations.candidate.length <= MAX_OBSERVATIONS,
     'review-volume', 'Choose a narrower review window');
   const all = new Set(authority.routes.keys());
   const comparison = grouping(observations.active, all);
   const incoming = grouping(observations.candidate, all);
   const changed = policiesDiffer(active, candidate, authority);
-  const routes = [...authority.routes.values()].map(route =>
-    routeReview(authority, route, active.rules.get(route.id), candidate.rules.get(route.id),
-      incoming.get(route.id) ?? new Map(), comparison.get(route.id) ?? new Map()));
+  const resumptions = evaluateResumptions(authority, active, candidate,
+    extras.resumeActive ?? [], extras.resumeCandidate ?? [], extras.resolveOriginal);
+  const pendingResumeRoutes = new Set(
+    resumptions.candidate.filter(item => item.status === AWAITING_EVIDENCE).map(item => item.route));
+  const routes = [...authority.routes.values()].map(route => {
+    const review = routeReview(authority, route, active.rules.get(route.id), candidate.rules.get(route.id),
+      incoming.get(route.id) ?? new Map(), comparison.get(route.id) ?? new Map());
+    return { ...review, resumptions: resumptions.candidate.filter(item => item.route === route.id) };
+  });
   const required = new Set(changed);
   // Even an unchanged route blocks if the candidate run reports a forbidden transmission.
+  // A resume still awaiting its original connection is an unresolved evidence gap.
+  // A definitive no-inheritance verdict is recorded as a non-endorsement of that sample;
+  // the route's publication eligibility still rests on complete current verification.
   const blockers = routes.flatMap(route => {
     const needsEvidence = required.has(route.route) || candidate.rules.get(route.route)?.enabled === true;
     const disabled = candidate.rules.get(route.route)?.enabled !== true;
     if (disabled && route.violations.length === 0) {
       return []; // A deliberate shutdown does not require a successful delivery.
     }
-    return (needsEvidence && !route.eligible) || route.violations.length ? [route.route] : [];
+    return (needsEvidence && !route.eligible) || route.violations.length || pendingResumeRoutes.has(route.route)
+      ? [route.route] : [];
   });
   const report = {
     registry: authority.digest, active: active.digest, candidate: candidate.digest,
-    window, stagedAt, changed, blockers, routes,
+    window, stagedAt, changed, blockers, routes, resumptions,
   };
   return { report, digest: digest(report) };
 }

@@ -1,6 +1,7 @@
 import { check, parse, stable } from '../lib/format.js';
 import { historical, loadPolicy } from './control.js';
 import { loadBatch } from './records.js';
+import { loadResumeBatch } from './resumes.js';
 import { state } from './store.js';
 import { timeline, verifyTimeline } from './timeline.js';
 
@@ -28,6 +29,14 @@ function checkFact(q, authority, item, view) {
         batch.body.policy === item.extra.policy && batch.body.exchanges.length === item.extra.exchanges,
         'journal-projection', 'Admission event differs from signed input');
       view.batches++;
+      return;
+    }
+    case 'resume-admitted': {
+      const batch = loadResumeBatch(q, authority, reference);
+      check(batch.arrived === now && batch.body.collector === item.extra.collector &&
+        batch.body.policy === item.extra.policy && batch.body.records.length === item.extra.records,
+        'journal-projection', 'Resumption admission event differs from signed input');
+      view.resumeBatches++;
       return;
     }
     case 'reviewed': {
@@ -59,7 +68,8 @@ function checkFact(q, authority, item, view) {
 
 export function inspectIntegrity(q, authority, anchor) {
   const summary = verifyTimeline(q, anchor);
-  const projected = { active: null, staged: null, stageAt: null, policyCount: 1, batches: 0, reviews: 0, releases: 0 };
+  const projected = { active: null, staged: null, stageAt: null, policyCount: 1, batches: 0,
+    resumeBatches: 0, reviews: 0, releases: 0 };
   let cursor = 0;
   while (true) {
     const response = timeline(q, cursor, 64);
@@ -71,15 +81,20 @@ export function inspectIntegrity(q, authority, anchor) {
   check(actual.active === projected.active && actual.staged === projected.staged && actual.stage_at === projected.stageAt,
     'journal-projection', 'Stored state differs from the journal');
   const counts = q.get(`SELECT (SELECT count(*) FROM policies) policyCount, (SELECT count(*) FROM batches) batches,
-    (SELECT count(*) FROM reviews) reviews, (SELECT count(*) FROM releases) releases`);
+    (SELECT count(*) FROM resume_batches) resumeBatches, (SELECT count(*) FROM reviews) reviews,
+    (SELECT count(*) FROM releases) releases`);
   for (const [key, count] of Object.entries(counts)) {
     check(count === projected[key], 'journal-projection', 'Store contains records missing from the journal');
   }
   const missing = q.get(`SELECT sequence FROM journal WHERE event='admitted' AND reference NOT IN
     (SELECT digest FROM batches) LIMIT 1`);
   check(!missing, 'journal-projection', 'A journal admission has no corresponding packet');
+  const missingResume = q.get(`SELECT sequence FROM journal WHERE event='resume-admitted' AND reference NOT IN
+    (SELECT digest FROM resume_batches) LIMIT 1`);
+  check(!missingResume, 'journal-projection', 'A resumption journal entry has no corresponding packet');
   const registryDocument = parse(actual.registry, 'stored registry');
   check(stable(registryDocument) === stable(authority.document), 'journal-projection', 'Registry differs from its normalized form');
   return { ...summary, active: projected.active, candidate: projected.staged,
-    batches: projected.batches, reviews: projected.reviews, releases: projected.releases };
+    batches: projected.batches, resumeBatches: projected.resumeBatches,
+    reviews: projected.reviews, releases: projected.releases };
 }

@@ -1,10 +1,14 @@
 import { evaluate, windowBounds } from '../gate/review.js';
 import { staticFindings } from '../gate/authorize.js';
-import { check, digest, hex, id, parse, shape, stable, time } from '../lib/format.js';
+import { check, compare, digest, hex, id, parse, shape, stable, time } from '../lib/format.js';
 import { policy } from '../lib/policy.js';
-import { freezeInputs, retake, select } from './records.js';
+import { freezeInputs, loadBatch, retake, select } from './records.js';
+import {
+  allResumeRecords, freezeResumeInputs, retakeResumes, selectResumes,
+} from './resumes.js';
 import { state } from './store.js';
 import { event } from './timeline.js';
+import { adjudicateResume, resumeCounts, RESUME_STATE_LABELS } from '../gate/resume.js';
 
 export function seed(q, authority, raw, at) {
   time(at, 'initialization time');
@@ -47,7 +51,40 @@ export function stage(q, authority, context, raw, at) {
   return { digest: planned.digest, duplicate: false, stagedAt: at };
 }
 
-function currentResult(q, authority, context, window) {
+// Resolves a resumption's pointer to its admitted original full-connection exchange.
+// Missing references are reported as null so adjudication can return 暂待补证 instead
+// of failing the whole review; stored integrity damage still propagates.
+// When asOf is given, original batches that arrived later are invisible, so a frozen
+// review is reconstructed exactly as it was at its own review time.
+export function originalResolver(q, authority, seen = new Map(), asOf = null) {
+  const policies = new Map();
+  return reference => {
+    if (!reference || typeof reference.batch !== 'string' || typeof reference.exchange !== 'string') {
+      return null;
+    }
+    let batch;
+    try {
+      batch = seen.get(reference.batch) ?? loadBatch(q, authority, reference.batch);
+    } catch (error) {
+      if (error?.code === 'batch-missing') return null;
+      throw error;
+    }
+    if (asOf !== null && batch.arrived > asOf) return null;
+    seen.set(reference.batch, batch);
+    const payload = batch.exchanges.get(reference.exchange);
+    if (!payload) return null;
+    if (!policies.has(batch.body.policy)) {
+      policies.set(batch.body.policy, q.get('SELECT digest FROM policies WHERE digest=?', batch.body.policy)
+        ? loadPolicy(q, authority, batch.body.policy) : null);
+    }
+    const originPolicy = policies.get(batch.body.policy);
+    const rule = originPolicy?.rules.get(payload.route) ?? null;
+    return { payload, batch: reference.batch, collector: batch.body.collector,
+      policyDigest: batch.body.policy, rule };
+  };
+}
+
+function currentResult(q, authority, context, window, asOf = null) {
   check(context.staged, 'no-candidate', 'Stage a policy before reviewing');
   const active = loadPolicy(q, authority, context.active);
   const candidate = loadPolicy(q, authority, context.staged);
@@ -55,14 +92,49 @@ function currentResult(q, authority, context, window) {
     active: select(q, authority, active.digest, window),
     candidate: select(q, authority, candidate.digest, window, context.stage_at),
   };
-  const summary = evaluate(authority, active, candidate, window, observations, context.stage_at);
-  return { ...summary, bindings: freezeInputs(observations) };
+  const resumeObservations = {
+    active: selectResumes(q, authority, active.digest, window),
+    candidate: selectResumes(q, authority, candidate.digest, window, context.stage_at),
+  };
+  const resolveOriginal = originalResolver(q, authority, new Map(), asOf);
+  const summary = evaluate(authority, active, candidate, window, observations, context.stage_at, {
+    resumeActive: resumeObservations.active,
+    resumeCandidate: resumeObservations.candidate,
+    resolveOriginal,
+  });
+  return {
+    ...summary,
+    bindings: {
+      ...freezeInputs(observations),
+      resume: {
+        active: freezeResumeInputs(resumeObservations.active),
+        candidate: freezeResumeInputs(resumeObservations.candidate),
+      },
+    },
+  };
+}
+
+export function resumeQuery(q, authority, raw, now) {
+  shape(raw, ['from', 'through', 'policy'], 'resume query');
+  const window = windowBounds(raw.from, raw.through, now, false);
+  const policy = loadPolicy(q, authority, hex(raw.policy, 'policy digest'));
+  const records = allResumeRecords(q, authority, window);
+  const resolveOriginal = originalResolver(q, authority, new Map(), now);
+  const verdicts = records.map(item => {
+    const rule = policy.rules.get(item.payload.route) ?? null;
+    return { batch: item.batch, collector: item.collector, reportedPolicy: item.policy,
+      ...adjudicateResume(authority, rule, item.payload, resolveOriginal) };
+  }).sort((a, b) => a.at - b.at || compare(a.collector, b.collector) || compare(a.id, b.id));
+  return {
+    policy: policy.digest, window, total: verdicts.length, counts: resumeCounts(verdicts),
+    stateLabels: RESUME_STATE_LABELS, verdicts,
+  };
 }
 
 export function review(q, authority, context, raw, at) {
   shape(raw, ['from', 'through'], 'review period');
   const window = windowBounds(raw.from, raw.through, at);
-  const entry = currentResult(q, authority, context, window);
+  const entry = currentResult(q, authority, context, window, at);
   const change = q.run('INSERT OR IGNORE INTO reviews VALUES (?,?,?,?,?,?,?,?,?)', entry.digest,
     context.active, context.staged, window.from, window.through, context.stage_at, at,
   stable(entry.report), stable(entry.bindings));
@@ -78,7 +150,8 @@ function frozen(q, reference) {
     report.window.from === row.captured_from && report.window.through === row.captured_until && report.stagedAt === row.stage_at,
     'review-integrity', 'Stored review differs from its original summary');
   const bindings = parse(row.references_json, 'stored input references');
-  shape(bindings, ['active', 'candidate'], 'stored inputs');
+  shape(bindings, ['active', 'candidate', 'resume'], 'stored inputs');
+  shape(bindings.resume, ['active', 'candidate'], 'stored resumption inputs');
   return { row, report, bindings };
 }
 
@@ -89,12 +162,28 @@ export function historical(q, authority, reference) {
   const active = loadPolicy(q, authority, row.active);
   const candidate = loadPolicy(q, authority, row.candidate);
   const seen = new Map();
+  const resumeSeen = new Map();
+  const resumeBindings = bindings.resume ?? { active: [], candidate: [] };
+  const resumeActive = retakeResumes(q, authority, resumeBindings.active ?? [], active.digest, window, null, resumeSeen);
+  const resumeCandidate = retakeResumes(q, authority, resumeBindings.candidate ?? [], candidate.digest,
+    window, row.stage_at, resumeSeen);
+  const resolveOriginal = originalResolver(q, authority, seen, row.reviewed_at);
   const rebuilt = evaluate(authority, active, candidate, window, {
     active: retake(q, authority, bindings.active, active.digest, window, null, seen),
     candidate: retake(q, authority, bindings.candidate, candidate.digest, window, row.stage_at, seen),
-  }, row.stage_at);
+  }, row.stage_at, { resumeActive, resumeCandidate, resolveOriginal });
   check(rebuilt.digest === reference && [...seen.values()].every(item => item.arrived <= row.reviewed_at),
     'review-integrity', 'Reconstructed evidence differs from the frozen review');
+  const extraPolicyDigests = new Set();
+  for (const side of ['active', 'candidate']) {
+    for (const verdict of rebuilt.report.resumptions[side]) {
+      const policyDigest = verdict.original?.policy;
+      if (policyDigest && policyDigest !== row.active && policyDigest !== row.candidate) {
+        extraPolicyDigests.add(policyDigest);
+      }
+    }
+  }
+  const extraPolicies = [...extraPolicyDigests].map(digestValue => loadPolicy(q, authority, digestValue).document);
   const approval = q.get('SELECT * FROM releases WHERE review=?', reference) ?? null;
   if (approval) {
     check(approval.before === row.active && approval.after === row.candidate && approval.approved >= row.reviewed_at,
@@ -103,7 +192,8 @@ export function historical(q, authority, reference) {
     windowBounds(window.from, window.through, approval.approved);
   }
   return { digest: reference, report: rebuilt.report, reviewAt: row.reviewed_at, stagedAt: row.stage_at,
-    bindings, approval, packets: [...seen.values()].map(item => item.packet) };
+    bindings, approval, packets: [...seen.values()].map(item => item.packet),
+    resumePackets: [...resumeSeen.values()].map(item => item.packet), extraPolicies };
 }
 
 export function approve(q, authority, context, raw, at) {
@@ -119,7 +209,7 @@ export function approve(q, authority, context, raw, at) {
   }
   check(context.active === expected && context.staged === proof.report.candidate && context.stage_at === proof.stagedAt,
     'changed-candidate', 'Active or staged policy changed after review');
-  const latest = currentResult(q, authority, context, windowBounds(proof.report.window.from, proof.report.window.through, at));
+  const latest = currentResult(q, authority, context, windowBounds(proof.report.window.from, proof.report.window.through, at), at);
   check(latest.digest === raw.review, 'stale-review', 'Evidence changed after review');
   check(!latest.report.blockers.length, 'review-blocked', 'Review has unresolved issues');
   q.run('INSERT INTO releases(review,before,after,operator,approved) VALUES (?,?,?,?,?)',
@@ -135,6 +225,7 @@ export function dashboard(q) {
     registry: context.matter, active: context.active, candidate: context.staged,
     stageAt: context.stage_at, lastOperation: context.clock,
     batches: q.get('SELECT count(*) AS count FROM batches').count,
+    resumeBatches: q.get('SELECT count(*) AS count FROM resume_batches').count,
     reviews: q.get('SELECT count(*) AS count FROM reviews').count,
     releases: q.get('SELECT count(*) AS count FROM releases').count,
   };
